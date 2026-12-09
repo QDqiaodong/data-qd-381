@@ -1,5 +1,13 @@
 """Durably coordinate paired allocations across separate SQLite capacity pools."""
+import base64
+import hashlib
+import os
+import shutil
+import struct
+from collections.abc import Mapping
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 import fcntl
 import json
@@ -9,6 +17,25 @@ import sqlite3
 
 IDENTITY = re.compile(r'[A-Za-z0-9_-]{1,64}')
 MAX_UNITS = 1000000
+
+# ---------------------------------------------------------------------------
+# Cross-database disaster-recovery backup format (version 1)
+#
+# Stream layout, all integers big-endian:
+#   MAGIC (9 bytes)
+#   u32 header length + header JSON (format/version/checkpoint/checksum)
+#   u64 body length + body JSON (logical snapshots of the three databases)
+#
+# The sink only needs ``write(bytes)`` and is never seeked.  The reader only
+# needs ``read(n)``; frames make the stream self-delimiting over pipes too.
+# ---------------------------------------------------------------------------
+BACKUP_MAGIC = b'CCBAK0001'
+BACKUP_FORMAT = 'cc-coordinator-cross-db-backup'
+BACKUP_VERSION = 1
+BACKUP_POOL_KEYS = ('bench', 'storage')
+BACKUP_WRITE_CHUNK = 64 * 1024
+BACKUP_MAX_HEADER = 1 << 20
+BACKUP_MAX_BODY = 256 << 20
 
 
 class AllocationError(ValueError):
@@ -377,3 +404,364 @@ class Coordinator:
                     for identity, plan, state, done in queued}
             self._recover_cancellations()
             return result
+
+    # ------------------------------------------------------------------
+    # Online cross-three-database disaster-recovery checkpoint
+    #
+    # ``backup`` fixes one real checkpoint and materializes the complete
+    # logical contents of the coordinator plus both pools BEFORE the first
+    # byte is written to the sink.  It never writes to the source databases
+    # and never holds the coordinator lock or a SQLite read transaction while
+    # the sink drains, so a slow receiver cannot stall online allocation or
+    # pin the source WAL against checkpoint reclaim.
+    # ------------------------------------------------------------------
+
+    def _lock_path(self):
+        return self.path.with_suffix(self.path.suffix + '.lock')
+
+    def backup(self, sink):
+        """Write one complete recoverable checkpoint to a binary ``sink``.
+
+        ``sink`` only has to implement ``write(bytes)``; it is never seeked.
+        Any error raised by the sink propagates to the caller; the source
+        system's business state is untouched and its allocations continue.
+        Returns the stable checkpoint identifier recorded in the package.
+        """
+        write = getattr(sink, 'write', None)
+        if not callable(write):
+            raise AllocationError('backup sink must support write(bytes)')
+        if set(self.pools) != set(BACKUP_POOL_KEYS):
+            raise AllocationError('backup supports the bench and storage pools')
+
+        checkpoint_id = (
+            'ckpt-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+            + '-' + secrets.token_hex(6))
+        snapshot = self._capture_backup_snapshot(checkpoint_id)
+        body = json.dumps(snapshot, ensure_ascii=False, sort_keys=True,
+                          separators=(',', ':')).encode('utf-8')
+        header = {
+            'format': BACKUP_FORMAT,
+            'version': BACKUP_VERSION,
+            'checkpoint': checkpoint_id,
+            'captured_at': snapshot['captured_at'],
+            'body_len': len(body),
+            'body_sha256': hashlib.sha256(body).hexdigest(),
+            'source_limits': {name: self._pool_capacity(name)
+                             for name in BACKUP_POOL_KEYS},
+        }
+        header_bytes = json.dumps(header, ensure_ascii=False, sort_keys=True,
+                                 separators=(',', ':')).encode('utf-8')
+
+        # First handed-over data: magic plus the manifest frame.  The checkpoint
+        # is already fixed and every source connection/lock is released.
+        write(BACKUP_MAGIC + struct.pack('>I', len(header_bytes)) + header_bytes)
+        write(struct.pack('>Q', len(body)))
+        for offset in range(0, len(body), BACKUP_WRITE_CHUNK):
+            write(body[offset:offset + BACKUP_WRITE_CHUNK])
+        return checkpoint_id
+
+    def _pool_capacity(self, name):
+        with closing(connect(self.pools[name].path)) as conn:
+            row = conn.execute('SELECT capacity FROM config WHERE id=1').fetchone()
+        return None if row is None else row[0]
+
+    def _capture_backup_snapshot(self, checkpoint_id):
+        snapshot = {
+            'format': BACKUP_FORMAT,
+            'version': BACKUP_VERSION,
+            'checkpoint': checkpoint_id,
+            'captured_at': datetime.now(timezone.utc).isoformat(),
+            'databases': {},
+        }
+        # Best-effort global barrier: when the coordinator lock is free the
+        # three reads happen under the same exclusive serialization as every
+        # decision transition.  If a stuck coordinator already holds the lock
+        # (the "decision recorded, pool commits unfinished" interruption), a
+        # blocking lock would withhold the first data forever; proceed
+        # lock-free instead.  The protocol's write ordering (durable decision
+        # before pool preparation; committed decision after both prepares)
+        # plus restore-time settlement still makes the snapshot a real,
+        # recoverable checkpoint.
+        lock_handle = None
+        locked = False
+        try:
+            lock_handle = open(self._lock_path(), 'a+b')
+            try:
+                fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except BlockingIOError:
+                locked = False
+            snapshot['databases']['coordinator'] = _dump_database(self.path)
+            for name in BACKUP_POOL_KEYS:
+                snapshot['databases'][name] = _dump_database(self.pools[name].path)
+        finally:
+            if lock_handle is not None:
+                if locked:
+                    try:
+                        fcntl.flock(lock_handle, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                lock_handle.close()
+        return snapshot
+
+    @classmethod
+    def restore(cls, destination, source, limits):
+        """Take over from a complete backup read from binary ``source``.
+
+        ``destination`` must not already exist and ``limits`` names the two
+        new pool capacities (``{'bench': n, 'storage': n}``).  The stream is
+        fully read and checksum-verified, loaded into a staging directory,
+        settled exactly like ``recover()`` (durable commits are completed,
+        pending/undecided preparations roll back, deferred storage releases
+        run), and capacity-checked against the settled occupancy.  Only then
+        is the staging directory atomically published at ``destination`` and
+        a ready-to-allocate ``Coordinator`` returned.
+
+        Every failure raises :class:`AllocationError`, removes the staging
+        area and never leaves a published target; the same ``destination``
+        path can be retried with a fresh backup reader and new limits.
+        Restore and all later allocation touch only ``destination``.
+        """
+        dest = Path(destination)
+        if dest.exists():
+            raise AllocationError('restore destination already exists')
+        target_limits = _validate_restore_limits(limits)
+        _header, snapshot = _read_backup(source)
+
+        parent = dest.parent if str(dest.parent) else Path('.')
+        parent.mkdir(parents=True, exist_ok=True)
+        stage = parent / ('.' + dest.name + '.restore-'
+                          + str(os.getpid()) + '-' + secrets.token_hex(8))
+        renamed = False
+        try:
+            stage.mkdir()
+            bench_path = stage / 'bench.sqlite'
+            storage_path = stage / 'storage.sqlite'
+            coordinator_path = stage / 'coordinator.sqlite'
+
+            # Target schema owns the new capacities and the destination paths.
+            pools = {
+                'bench': Pool.initialize(bench_path, target_limits['bench']),
+                'storage': Pool.initialize(storage_path, target_limits['storage']),
+            }
+            coordinator = cls(coordinator_path, pools)
+
+            databases = snapshot['databases']
+            _load_snapshot_tables(coordinator_path, databases['coordinator'])
+            _load_snapshot_tables(bench_path, databases['bench'])
+            _load_snapshot_tables(storage_path, databases['storage'])
+
+            # Honor every decision confirmed at the checkpoint: finish the
+            # two-pool commits the interrupted process could not write, abort
+            # decisions that never reached committed, and roll back any
+            # prepared row without a settled decision.
+            coordinator.recover()
+            for pool in pools.values():
+                with writing(pool.path) as conn:
+                    conn.execute(
+                        "UPDATE allocation SET state='aborted' WHERE state='prepared'")
+
+            used = {name: sum(pool.held().values()) for name, pool in pools.items()}
+            for name in BACKUP_POOL_KEYS:
+                if used[name] > target_limits[name]:
+                    raise AllocationError(
+                        f'cannot restore backup: {name} settled occupancy '
+                        f'{used[name]} exceeds requested limit {target_limits[name]}')
+
+            # Point the coordinator settings at the paths the published
+            # directory will have, before the atomic directory rename.
+            final_pools = {
+                name: Pool(dest / (name + '.sqlite'))
+                for name in BACKUP_POOL_KEYS}
+            configured = json.dumps(
+                {key: str(pool.path) for key, pool in final_pools.items()},
+                sort_keys=True)
+            with writing(coordinator_path) as conn:
+                conn.execute('UPDATE settings SET pools=? WHERE id=1', (configured,))
+
+            os.rename(stage, dest)
+            renamed = True
+            return cls(dest / 'coordinator.sqlite', final_pools)
+        except BaseException:
+            shutil.rmtree(stage, ignore_errors=True)
+            if renamed:
+                # A failure while opening the published target must not leave
+                # a "published" Coordinator behind.
+                shutil.rmtree(dest, ignore_errors=True)
+            raise
+
+
+# ---------------------------------------------------------------------------
+# Backup wire format and snapshot helpers
+# ---------------------------------------------------------------------------
+
+def _quote_ident(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _encode_cell(value):
+    if isinstance(value, bytes):
+        return {'__base64__': base64.b64encode(value).decode('ascii')}
+    return value
+
+
+def _decode_cell(value):
+    if isinstance(value, dict) and set(value) == {'__base64__'}:
+        return base64.b64decode(value['__base64__'].encode('ascii'))
+    return value
+
+
+def _dump_database(path):
+    """Return a consistent logical snapshot of every user table in one DB."""
+    tables = {}
+    with closing(connect(path)) as conn:
+        conn.execute('PRAGMA query_only=ON')
+        conn.execute('BEGIN')
+        master = conn.execute(
+            "SELECT name, sql FROM sqlite_master "
+            "WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall()
+        for name, create_sql in master:
+            columns = [row[1] for row in conn.execute(
+                f'PRAGMA table_info({_quote_ident(name)})').fetchall()]
+            rows = conn.execute(
+                f'SELECT * FROM {_quote_ident(name)}').fetchall()
+            tables[name] = {
+                'sql': create_sql,
+                'columns': columns,
+                'rows': [[_encode_cell(cell) for cell in row] for row in rows],
+            }
+    return {'tables': tables}
+
+
+def _as_binary_reader(source):
+    if hasattr(source, 'read') and callable(source.read):
+        return source, None
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return BytesIO(bytes(source)), None
+    if isinstance(source, (str, os.PathLike)):
+        handle = open(os.fspath(source), 'rb')
+        return handle, handle.close
+    raise AllocationError('restore source must be a binary read end')
+
+
+def _read_exact(reader, size):
+    parts = []
+    remaining = size
+    while remaining > 0:
+        chunk = reader.read(remaining)
+        if chunk is None:
+            chunk = b''
+        if isinstance(chunk, str):
+            raise AllocationError('backup source must be binary, not text')
+        if not chunk:
+            raise AllocationError('truncated backup stream')
+        parts.append(chunk)
+        remaining -= len(chunk)
+    return b''.join(parts)
+
+
+def _read_backup(source):
+    """Read and verify a complete backup envelope. Returns (header, snapshot)."""
+    reader, closer = _as_binary_reader(source)
+    try:
+        # A retry may reuse a seekable reader (file/BytesIO) that was already
+        # drained by a failed capacity check; start from the magic frame.
+        seekable = getattr(reader, 'seekable', None)
+        if callable(seekable) and seekable():
+            try:
+                reader.seek(0)
+            except (OSError, ValueError):
+                pass
+        magic = _read_exact(reader, len(BACKUP_MAGIC))
+        if magic != BACKUP_MAGIC:
+            raise AllocationError('backup is not a Coordinator backup (bad magic)')
+        header_len = struct.unpack('>I', _read_exact(reader, 4))[0]
+        if header_len == 0 or header_len > BACKUP_MAX_HEADER:
+            raise AllocationError('backup header frame is invalid')
+        try:
+            header = json.loads(
+                _read_exact(reader, header_len).decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise AllocationError('backup header is corrupted') from exc
+        body_len = struct.unpack('>Q', _read_exact(reader, 8))[0]
+        if body_len > BACKUP_MAX_BODY:
+            raise AllocationError('backup body frame is invalid')
+        body = _read_exact(reader, body_len)
+    finally:
+        if closer is not None:
+            closer()
+
+    if not isinstance(header, dict) or header.get('format') != BACKUP_FORMAT:
+        raise AllocationError('backup format is unsupported or corrupted')
+    if header.get('version') != BACKUP_VERSION:
+        raise AllocationError('backup version is unsupported')
+    if header.get('body_sha256') != hashlib.sha256(body).hexdigest():
+        raise AllocationError('backup checksum mismatch: truncated or corrupted')
+    try:
+        snapshot = json.loads(body.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AllocationError('backup body is corrupted') from exc
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get('databases'), dict):
+        raise AllocationError('backup snapshot is invalid')
+    databases = snapshot['databases']
+    for key in ('coordinator', *BACKUP_POOL_KEYS):
+        db = databases.get(key)
+        if not isinstance(db, dict) or not isinstance(db.get('tables'), dict):
+            raise AllocationError(f'backup is missing the {key} database snapshot')
+    return header, snapshot
+
+
+def _validate_restore_limits(limits):
+    if isinstance(limits, Mapping):
+        items = dict(limits)
+    elif isinstance(limits, (tuple, list)) and len(limits) == len(BACKUP_POOL_KEYS):
+        items = dict(zip(BACKUP_POOL_KEYS, limits))
+    else:
+        raise AllocationError('limits must name the bench and storage pool limits')
+    if set(items) != set(BACKUP_POOL_KEYS):
+        raise AllocationError('limits must provide exactly bench and storage')
+    result = {}
+    for name in BACKUP_POOL_KEYS:
+        value = items[name]
+        check_units(value)
+        result[name] = value
+    return result
+
+
+def _load_snapshot_tables(path, dump):
+    """Load a dumped database into an initialized target database.
+
+    ``settings`` (coordinator paths) and ``config`` (pool capacity) are owned
+    by the restore target and are intentionally not overwritten.  Tables that
+    do not exist yet (the bench voucher ledger) are created from the dumped
+    schema.
+    """
+    skip_tables = {'settings', 'config'}
+    with writing(path) as conn:
+        for table, payload in dump['tables'].items():
+            if table in skip_tables or table.startswith('sqlite_'):
+                continue
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (table,)).fetchone()
+            if not exists:
+                create_sql = payload.get('sql')
+                if not isinstance(create_sql, str):
+                    raise AllocationError(f'backup lacks schema for table {table}')
+                conn.execute(create_sql)
+            target_columns = [row[1] for row in conn.execute(
+                f'PRAGMA table_info({_quote_ident(table)})').fetchall()]
+            source_columns = list(payload['columns'])
+            columns = [column for column in source_columns if column in target_columns]
+            if not columns:
+                continue
+            col_sql = ','.join(_quote_ident(column) for column in columns)
+            param_sql = ','.join('?' for _ in columns)
+            insert_sql = (
+                f'INSERT OR REPLACE INTO {_quote_ident(table)} '
+                f'({col_sql}) VALUES ({param_sql})')
+            source_index = {column: i for i, column in enumerate(source_columns)}
+            for row in payload['rows']:
+                values = [_decode_cell(row[source_index[column]]) for column in columns]
+                conn.execute(insert_sql, values)
