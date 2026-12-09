@@ -18,6 +18,12 @@ import sqlite3
 IDENTITY = re.compile(r'[A-Za-z0-9_-]{1,64}')
 MAX_UNITS = 1000000
 
+# Batch admission bounds and the lexicographic choice ranking sentinels.
+BATCH_MAX_CANDIDATES = 12
+BATCH_MAX_PLANS = 3
+BATCH_SKIP = -1
+BATCH_PLAN_NONE = 255
+
 # ---------------------------------------------------------------------------
 # Cross-database disaster-recovery backup format (version 1)
 #
@@ -54,6 +60,138 @@ def check_id(name):
 def check_units(units):
     if type(units) is not int or not 1 <= units <= MAX_UNITS:
         raise AllocationError('invalid allocation size')
+
+
+# ---------------------------------------------------------------------------
+# Atomic batch admission helpers
+#
+# A batch carries 1..12 ordered candidates; each candidate carries 1..3
+# ordered, pairwise distinct two-pool plans.  The optimizer maximizes the
+# number of experiments that can start inside the capacity available at the
+# decision instant, with the spec'd lexicographic tie-breaks (earlier candidate
+# first, then the earlier listed plan of that candidate).  The whole chosen
+# roster is one durable batch decision: one ``batch`` row plus one ordinary
+# ``decision`` row per admitted experiment, so the existing reserve/recover/
+# cancel machinery keeps working unchanged for every admitted identity.
+# ---------------------------------------------------------------------------
+
+def canonical_plan(plan):
+    """Validate a two-pool plan and return its normalized ``{pool: units}``."""
+    if not isinstance(plan, dict):
+        raise AllocationError('allocation requires a plan object')
+    if set(plan.keys()) != set(BACKUP_POOL_KEYS):
+        raise AllocationError('allocation requires both pools')
+    normalized = {}
+    for name in BACKUP_POOL_KEYS:
+        units = plan[name]
+        check_units(units)
+        normalized[name] = units
+    return normalized
+
+
+def validate_batch_candidates(candidates):
+    """Validate the ordered batch input and return normalized candidates.
+
+    Returns ``[(identity, [canonical_plan, ...]), ...]`` in input order.
+    Raises :class:`AllocationError` for malformed input or a repeated
+    experiment identity inside the batch.
+    """
+    if not isinstance(candidates, (list, tuple)) or not (
+            1 <= len(candidates) <= BATCH_MAX_CANDIDATES):
+        raise AllocationError(
+            f'batch requires a list of 1 to {BATCH_MAX_CANDIDATES} candidates')
+    normalized = []
+    seen_identities = set()
+    for item in candidates:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise AllocationError('each batch candidate must be (identity, plans)')
+        identity, plans = item
+        check_id(identity)
+        if identity in seen_identities:
+            raise AllocationError('batch experiment identities must be unique')
+        seen_identities.add(identity)
+        if not isinstance(plans, (list, tuple)) or not (
+                1 <= len(plans) <= BATCH_MAX_PLANS):
+            raise AllocationError(
+                f'each candidate requires 1 to {BATCH_MAX_PLANS} plans')
+        canonical_plans = []
+        seen_plan_fingerprints = set()
+        for plan in plans:
+            canonical = canonical_plan(plan)
+            fingerprint = json.dumps(
+                canonical, sort_keys=True, separators=(',', ':'))
+            if fingerprint in seen_plan_fingerprints:
+                raise AllocationError('plans within a candidate must be distinct')
+            seen_plan_fingerprints.add(fingerprint)
+            canonical_plans.append(canonical)
+        normalized.append((identity, canonical_plans))
+    return normalized
+
+
+def encode_batch_input(normalized):
+    """Stable canonical encoding of the full ordered batch input."""
+    payload = [[identity, plans] for identity, plans in normalized]
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                      separators=(',', ':'))
+
+
+def encode_batch_result(chosen):
+    """Encode the ordered admitted ``(position, identity, plan)`` roster."""
+    payload = [[identity, plan] for _position, identity, plan in chosen]
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                      separators=(',', ':'))
+
+
+def decode_batch_result(result_encoded):
+    payload = json.loads(result_encoded)
+    return [(identity, dict(plan)) for identity, plan in payload]
+
+
+def optimize_batch(normalized, available_bench, available_storage):
+    """Return the comparator-best choice code for every candidate.
+
+    A code is ``BATCH_SKIP`` or the index of the chosen plan.  The ranking key
+    of a complete code vector is ``(-selected_count, membership, plan_rank)``:
+    ``membership[i]`` is 0 when candidate i is selected and 1 otherwise (earlier
+    candidates win the count tie), and ``plan_rank[i]`` is the chosen plan
+    index or a sentinel for a skip (earlier listed plans win once the roster is
+    fixed).
+
+    The forward DP keeps, for each consumed ``(bench, storage)`` pair, only the
+    best prefix key.  At equal resource usage the kept prefix dominates every
+    discarded prefix for any identical suffix (more selected experiments, or
+    the same count with a lexicographically better membership/plan prefix), so
+    merging is exact.
+    """
+    candidate_plans = [
+        [(plan['bench'], plan['storage']) for plan in plans]
+        for _identity, plans in normalized]
+    # usage (consumed bench, consumed storage) -> (ranking key, codes)
+    dp = {(0, 0): ((0, (), ()), ())}
+    for plans in candidate_plans:
+        nxt = {}
+
+        def extend(usage, codes):
+            count = sum(code != BATCH_SKIP for code in codes)
+            membership = tuple(0 if code != BATCH_SKIP else 1 for code in codes)
+            plan_rank = tuple(
+                code if code != BATCH_SKIP else BATCH_PLAN_NONE for code in codes)
+            key = (-count, membership, plan_rank)
+            old = nxt.get(usage)
+            if old is None or key < old[0]:
+                nxt[usage] = (key, codes)
+
+        for (used_bench, used_storage), (_key, codes) in dp.items():
+            extend((used_bench, used_storage), codes + (BATCH_SKIP,))
+            for plan_index, (plan_bench, plan_storage) in enumerate(plans):
+                new_usage = (used_bench + plan_bench,
+                             used_storage + plan_storage)
+                if (new_usage[0] <= available_bench
+                        and new_usage[1] <= available_storage):
+                    extend(new_usage, codes + (plan_index,))
+        dp = nxt
+    _best_key, codes = min(dp.values(), key=lambda entry: entry[0])
+    return codes
 
 
 def new_voucher():
@@ -261,6 +399,9 @@ class Coordinator:
             conn.execute('CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), pools TEXT NOT NULL)')
             conn.execute('CREATE TABLE IF NOT EXISTS decision (id TEXT PRIMARY KEY, plan TEXT NOT NULL, state TEXT NOT NULL, done INTEGER NOT NULL)')
             conn.execute('CREATE TABLE IF NOT EXISTS cancellation (id TEXT PRIMARY KEY, voucher TEXT NOT NULL UNIQUE, plan TEXT NOT NULL, storage_released INTEGER NOT NULL DEFAULT 0)')
+            conn.execute('CREATE TABLE IF NOT EXISTS batch (batch_id TEXT PRIMARY KEY, input TEXT NOT NULL, result TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL)')
+            conn.execute('CREATE TABLE IF NOT EXISTS batch_member (batch_id TEXT NOT NULL, identity TEXT NOT NULL, position INTEGER NOT NULL, plan TEXT NOT NULL, PRIMARY KEY (batch_id, identity))')
+            conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS batch_member_identity_uidx ON batch_member(identity)')
             configured = json.dumps({key: str(pool.path) for key, pool in pools.items()}, sort_keys=True)
             conn.execute('INSERT OR IGNORE INTO settings VALUES (1,?)', (configured,))
             if conn.execute('SELECT pools FROM settings').fetchone() != (configured,):
@@ -326,6 +467,156 @@ class Coordinator:
             state = 'aborted'
             self._decide(identity, state)
         return self._finish(identity, plan, state)
+
+    # ------------------------------------------------------------------
+    # Atomic batch admission
+    # ------------------------------------------------------------------
+
+    def _reject_batch_identity_conflicts(self, normalized):
+        """Reject a new batch when any candidate identity is already bound.
+
+        A coordinator ``decision`` row covers every ordinary reserve (including
+        a capacity-rejected one) and every previously admitted batch member;
+        the bench voucher ledger covers experiments that consumed a handoff
+        slip and therefore never have a coordinator decision row.
+        """
+        with closing(connect(self.path)) as conn:
+            decision_ids = {row[0] for row in conn.execute('SELECT id FROM decision')}
+            batch_identities = {
+                row[0] for row in conn.execute('SELECT identity FROM batch_member')}
+        for identity, _plans in normalized:
+            if identity in decision_ids:
+                raise AllocationError(
+                    f'identity {identity!r} already has a normal allocation record')
+            if identity in batch_identities:
+                raise AllocationError(
+                    f'identity {identity!r} was already admitted by another batch')
+            if self.pools['bench'].voucher_recipient(identity) is not None:
+                raise AllocationError(
+                    f'identity {identity!r} has already used a bench handoff voucher')
+
+    def admit_batch(self, batch_id, candidates, *, after_decision=None):
+        """Confirm one atomic batch decision and return its admitted roster.
+
+        ``candidates`` is an ordered list of 1..12 ``(identity, plans)``
+        pairs; each ``plans`` is an ordered list of 1..3 pairwise distinct
+        ``{'bench': n, 'storage': n}`` plans using the same identifier and unit
+        rules as :meth:`reserve`.  The optimizer admits the maximum possible
+        number of experiments within the capacity available at the decision
+        instant, breaking count ties by earlier candidate order and then by
+        earlier plan order.  The returned list is ordered by candidate input
+        order and contains ``(identity, plan)`` for every admitted experiment;
+        it is empty when nothing fits.
+
+        The first confirmation is durable (batch row plus committed member
+        decisions and completed two-pool commits) before ``after_decision`` is
+        invoked, and the coordinator lock is released first, so a blocking or
+        failing notifier cannot stall other callers.  Re-sending the same
+        ``batch_id`` with the same canonical ordered input returns the original
+        roster without invoking ``after_decision``; the same id with different
+        input raises :class:`AllocationError`.  Invalid input or a conflicting
+        candidate identity raises :class:`AllocationError` and writes no batch
+        decision.
+        """
+        check_id(batch_id)
+        if after_decision is not None and not callable(after_decision):
+            raise AllocationError('after_decision must be callable')
+        normalized = validate_batch_candidates(candidates)
+        input_encoded = encode_batch_input(normalized)
+
+        chosen = []
+        with self._exclusive():
+            with closing(connect(self.path)) as conn:
+                record = conn.execute(
+                    'SELECT input, result, state FROM batch WHERE batch_id=?',
+                    (batch_id,)).fetchone()
+            if record is not None:
+                stored_input, result_encoded, state = record
+                if stored_input != input_encoded:
+                    raise AllocationError(
+                        'batch id was already used with different ordered input')
+                if state != 'confirmed':
+                    raise AllocationError('batch decision is not confirmed')
+                return decode_batch_result(result_encoded)
+
+            # All conflict checks and the capacity snapshot happen under the
+            # same serialization as every reserve/cancel/recover transition.
+            self._reject_batch_identity_conflicts(normalized)
+            available = {}
+            for name in self.pools:
+                capacity = self._pool_capacity(name)
+                if capacity is None:
+                    raise AllocationError(f'{name} pool is not initialized')
+                used = sum(self.pools[name].held().values())
+                available[name] = capacity - used
+
+            codes = optimize_batch(
+                normalized, available['bench'], available['storage'])
+            for position, code in enumerate(codes):
+                if code != BATCH_SKIP:
+                    identity, plans = normalized[position]
+                    chosen.append((position, identity, plans[code]))
+
+            # Persist pending member decisions BEFORE touching the pools.  A
+            # process exit in this window leaves pending decisions plus their
+            # prepared rows, which recover() settles as aborts; no batch row
+            # exists yet, so no partial roster can ever be confirmed.
+            with writing(self.path) as conn:
+                for _position, identity, plan in chosen:
+                    encoded_plan = json.dumps(dict(sorted(plan.items())))
+                    conn.execute(
+                        'INSERT INTO decision (id, plan, state, done) '
+                        'VALUES (?, ?, ?, 0)',
+                        (identity, encoded_plan, 'pending'))
+
+            # Prepare both pools for every chosen member.  The selection was
+            # computed against the same held accounting and this lock is held,
+            # so every preparation fits; a failure here leaves the pending
+            # decisions for recovery to roll back.
+            for _position, identity, plan in chosen:
+                for name, units in plan.items():
+                    self.pools[name].prepare(identity, units)
+
+            # Atomic batch confirmation: all member decisions become committed
+            # together with the batch row, its frozen input/result and the
+            # identity links.  This single transaction is the decision point.
+            result_encoded = encode_batch_result(chosen)
+            created_at = datetime.now(timezone.utc).isoformat()
+            with writing(self.path) as conn:
+                for _position, identity, plan in chosen:
+                    changed = conn.execute(
+                        "UPDATE decision SET state='committed' "
+                        "WHERE id=? AND state='pending'",
+                        (identity,)).rowcount
+                    if changed != 1:
+                        raise AllocationError(
+                            f'batch member {identity!r} decision was not pending')
+                conn.execute(
+                    'INSERT INTO batch (batch_id, input, result, state, created_at) '
+                    'VALUES (?, ?, ?, ?, ?)',
+                    (batch_id, input_encoded, result_encoded, 'confirmed',
+                     created_at))
+                for position, identity, plan in chosen:
+                    conn.execute(
+                        'INSERT INTO batch_member '
+                        '(batch_id, identity, position, plan) '
+                        'VALUES (?, ?, ?, ?)',
+                        (batch_id, identity, position,
+                         json.dumps(plan, sort_keys=True, separators=(',', ':'))))
+
+            # Materialize both pool commits and mark each decision done.  An
+            # interruption here is completed idempotently by recover().
+            for _position, identity, plan in chosen:
+                self._finish(identity, plan, 'committed')
+
+        # The lock (and every write transaction) is released before the
+        # notification: the batch is already irrevocable and fully settled, so
+        # a blocked/raising/notifying-killed caller cannot stall other
+        # coordinators or hold the serialization lock.
+        result = [(identity, dict(plan)) for _position, identity, plan in chosen]
+        if after_decision is not None:
+            after_decision(result)
+        return result
 
     def cancel(self, identity):
         """Revoke a fully committed two-pool allocation.
