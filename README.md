@@ -1,0 +1,7 @@
+# Recoverable paired capacity allocation
+
+A laboratory allocation needs units from the bench and archival-capacity pools. Each pool has its own SQLite WAL database, and a coordinator uses a separate WAL database for the authoritative commit or abort decision. `Coordinator.reserve(id, plan)` prepares both sides before recording a durable commit. A known capacity rejection records an abort and releases preparations. A matching retry or `recover()` settles incomplete outcomes. A transaction with no recorded decision is aborted on recovery. Prepared and committed units both count against admission. Identifiers retain their outcomes and cannot be reused with a different plan.
+
+The participants may briefly show different local progress after a durable decision. Consumers should use the coordinator outcome as authoritative. Run one coordinator database per fixed pair of pool databases on a local POSIX filesystem. The coordinator serializes operations with an OS file lock. This baseline does not reclaim unbounded transaction history or undo a completed allocation. It demonstrates process interruption rather than media failure.
+
+Run `python3 -B -m unittest -v` and `python3 -B demo.py` with Python 3.11 and its standard SQLite library. The synthetic demo kills a real process after it records a commit, observes 2 and 3 prepared units, reopens the databases and applies both commits. A subsequent capacity rejection releases its partial preparation.
