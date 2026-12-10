@@ -18,6 +18,11 @@ import sqlite3
 IDENTITY = re.compile(r'[A-Za-z0-9_-]{1,64}')
 MAX_UNITS = 1000000
 
+# A sealed cycle prefix ends in '-' so it can only match an identifier's
+# beginning; matching is case-sensitive.
+SEAL_PREFIX = re.compile(r'[A-Za-z0-9_]{1,32}-')
+MAX_SEALED_PREFIXES = 128
+
 # Batch admission bounds and the lexicographic choice ranking sentinels.
 BATCH_MAX_CANDIDATES = 12
 BATCH_MAX_PLANS = 3
@@ -49,6 +54,11 @@ class AllocationError(ValueError):
 
 
 class Exhausted(AllocationError):
+    pass
+
+
+class RetiredIdentity(AllocationError):
+    """A sealed cycle prefix rejects new work under that prefix."""
     pass
 
 
@@ -194,6 +204,28 @@ def optimize_batch(normalized, available_bench, available_storage):
     return codes
 
 
+def check_seal_prefix(prefix):
+    if not isinstance(prefix, str) or not SEAL_PREFIX.fullmatch(prefix):
+        raise AllocationError('invalid sealed cycle prefix')
+    return prefix
+
+
+def _sealed_prefix(conn, identity):
+    """Return the longest sealed prefix matching ``identity``, or None."""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sealed_prefix'"
+    ).fetchone()
+    if exists is None:
+        return None
+    match = None
+    for (prefix,) in conn.execute(
+            'SELECT prefix FROM sealed_prefix '
+            'WHERE substr(?, 1, length(prefix)) = prefix', (identity,)):
+        if match is None or len(prefix) > len(match):
+            match = prefix
+    return match
+
+
 def new_voucher():
     # Unpredictable capability token; the bench database is the authority that
     # recognizes it, so a forged or altered string simply misses the ledger.
@@ -230,10 +262,43 @@ class Pool:
         with writing(pool.path) as conn:
             conn.execute('CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY CHECK(id=1), capacity INTEGER NOT NULL)')
             conn.execute('CREATE TABLE IF NOT EXISTS allocation (id TEXT PRIMARY KEY,units INTEGER NOT NULL, state TEXT NOT NULL)')
+            conn.execute('CREATE TABLE IF NOT EXISTS sealed_prefix (prefix TEXT PRIMARY KEY)')
             conn.execute('INSERT OR IGNORE INTO config VALUES (1,?)', (limit,))
             if conn.execute('SELECT capacity FROM config').fetchone() != (limit,):
                 raise AllocationError('different initialized capacity')
         return pool
+
+    def _create_sealed_table(self, conn):
+        conn.execute(
+            'CREATE TABLE IF NOT EXISTS sealed_prefix (prefix TEXT PRIMARY KEY)')
+
+    def add_sealed_prefixes(self, prefixes):
+        """Mirror the coordinator's sealed cycle prefixes into this pool.
+
+        ``start_bench`` must enforce retirement while only this bench
+        database is reachable, so the coordinator keeps the mirror current.
+        Re-adding an existing prefix is a no-op.
+        """
+        with writing(self.path) as conn:
+            self._create_sealed_table(conn)
+            for prefix in prefixes:
+                conn.execute(
+                    'INSERT OR IGNORE INTO sealed_prefix(prefix) VALUES (?)',
+                    (prefix,))
+
+    def forget_failed(self, identities):
+        """Delete this pool's failed (aborted) allocation rows.
+
+        Only rows already settled as aborted are removed; successful
+        occupancy, vouchers and prepared/committed rows are untouched.
+        """
+        if not identities:
+            return
+        with writing(self.path) as conn:
+            for identity in identities:
+                conn.execute(
+                    "DELETE FROM allocation WHERE id=? AND state='aborted'",
+                    (identity,))
 
     def prepare(self, identity, units):
         check_id(identity)
@@ -323,7 +388,8 @@ class Pool:
 
         Returns ``'started'``.  Every rejection raises AllocationError and
         leaves all occupancy unchanged.  Replaying the same experiment with
-        the exact same voucher is idempotent.
+        the exact same voucher is idempotent.  A sealed cycle prefix rejects a
+        matching new recipient even when only this bench database is reachable.
         """
         check_id(identity)
         if not isinstance(voucher, str) or not voucher:
@@ -342,6 +408,9 @@ class Pool:
                 raise AllocationError('voucher was already used by another experiment')
             if state != 'issued':
                 raise AllocationError('voucher cancellation is not confirmed')
+            if _sealed_prefix(conn, identity) is not None:
+                raise RetiredIdentity(
+                    'identity belongs to a sealed allocation cycle')
             # A fresh experiment must not hijack an identity already entered
             # as an ordinary (reserve-created) pool allocation.
             if conn.execute('SELECT 1 FROM allocation WHERE id=?', (identity,)).fetchone():
@@ -402,10 +471,35 @@ class Coordinator:
             conn.execute('CREATE TABLE IF NOT EXISTS batch (batch_id TEXT PRIMARY KEY, input TEXT NOT NULL, result TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL)')
             conn.execute('CREATE TABLE IF NOT EXISTS batch_member (batch_id TEXT NOT NULL, identity TEXT NOT NULL, position INTEGER NOT NULL, plan TEXT NOT NULL, PRIMARY KEY (batch_id, identity))')
             conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS batch_member_identity_uidx ON batch_member(identity)')
+            conn.execute('CREATE TABLE IF NOT EXISTS sealed_prefix (prefix TEXT PRIMARY KEY)')
+            conn.execute('CREATE TABLE IF NOT EXISTS reclaimed_prefix (prefix TEXT PRIMARY KEY)')
             configured = json.dumps({key: str(pool.path) for key, pool in pools.items()}, sort_keys=True)
             conn.execute('INSERT OR IGNORE INTO settings VALUES (1,?)', (configured,))
             if conn.execute('SELECT pools FROM settings').fetchone() != (configured,):
                 raise AllocationError('coordinator pool identity changed')
+
+    def _sealed_prefixes(self):
+        with closing(connect(self.path)) as conn:
+            return [row[0] for row in conn.execute(
+                'SELECT prefix FROM sealed_prefix')]
+
+    def _mirror_sealed_prefixes(self):
+        """Ensure every pool enforces the coordinator's sealed cycles.
+
+        The bench mirror is mandatory because ``start_bench`` must enforce
+        retirement with only that database reachable.  The storage mirror is
+        opportunistic: retirement of paired allocations is already decided
+        by the coordinator record.
+        """
+        prefixes = self._sealed_prefixes()
+        self.pools['bench'].add_sealed_prefixes(prefixes)
+        for name, pool in self.pools.items():
+            if name == 'bench':
+                continue
+            try:
+                pool.add_sealed_prefixes(prefixes)
+            except (sqlite3.DatabaseError, OSError):
+                pass
 
     @contextmanager
     def _exclusive(self):
@@ -432,19 +526,29 @@ class Coordinator:
             raise AllocationError('allocation requires both pools')
         for units in plan.values():
             check_units(units)
-        # An experiment already released through a bench voucher owns the
-        # bench batch and can never become an ordinary paired allocation,
-        # even if it asks for the same bench quantity.
-        if self.pools['bench'].voucher_recipient(identity) is not None:
-            raise AllocationError('identity already started from a bench voucher')
         plan = dict(sorted(plan.items()))
         encoded = json.dumps(plan)
         with self._exclusive():
             with writing(self.path) as conn:
                 prior = conn.execute('SELECT plan,state,done FROM decision WHERE id=?', (identity,)).fetchone()
-                if prior is None:
+                if prior is None and _sealed_prefix(conn, identity) is not None:
+                    raise RetiredIdentity(
+                        'identity belongs to a sealed allocation cycle')
+            # An experiment already released through a bench voucher owns the
+            # bench batch and can never become an ordinary paired allocation,
+            # even if it asks for the same bench quantity.  This check is
+            # inside the serialization because a reclaim pass may have erased
+            # the failed history of a sealed cycle while a retry is running.
+            if prior is None and self.pools['bench'].voucher_recipient(
+                    identity) is not None:
+                raise AllocationError(
+                    'identity already started from a bench voucher')
+            if prior is None:
+                with writing(self.path) as conn:
                     conn.execute("INSERT INTO decision VALUES (?,?,'pending',0)", (identity, encoded))
             if prior is not None:
+                # A known identity keeps its frozen outcome even if its cycle
+                # was sealed afterwards; confirmed work stays replayable.
                 if prior[0] != encoded:
                     raise AllocationError('identity already used with other quantities')
                 return self._resume(identity, plan, prior[1], prior[2])
@@ -538,6 +642,18 @@ class Coordinator:
                 if state != 'confirmed':
                     raise AllocationError('batch decision is not confirmed')
                 return decode_batch_result(result_encoded)
+
+            # A brand-new batch under a sealed cycle id (or carrying a sealed
+            # candidate identity) writes nothing: confirmation of retained,
+            # non-matching batches was frozen above and still replays.
+            with closing(connect(self.path)) as conn:
+                if _sealed_prefix(conn, batch_id) is not None:
+                    raise RetiredIdentity(
+                        'batch id belongs to a sealed allocation cycle')
+                if any(_sealed_prefix(conn, identity) is not None
+                       for identity, _plans in normalized):
+                    raise RetiredIdentity(
+                        'a candidate belongs to a sealed allocation cycle')
 
             # All conflict checks and the capacity snapshot happen under the
             # same serialization as every reserve/cancel/recover transition.
@@ -695,6 +811,143 @@ class Coordinator:
                     for identity, plan, state, done in queued}
             self._recover_cancellations()
             return result
+
+    # ------------------------------------------------------------------
+    # Sealing a finished cycle and reclaiming its failed history
+    #
+    # ``seal_prefix`` freezes one experiment/batch id prefix forever: any new
+    # matching reserve, batch id, batch candidate or handoff recipient is
+    # refused, while every already-recorded outcome stays untouched and
+    # replayable.  ``reclaim_prefix`` then erases the on-disk residue of that
+    # cycle — settled aborted allocations, confirmed empty batch rosters and
+    # the coordinator's decision/batch receipts for them — and compacts all
+    # three databases.  Deletions are idempotent and recomputed from the
+    # surviving receipts, so a killed pass simply finishes on retry; a
+    # ``reclaimed_prefix`` mark makes a later re-issue a pure no-op.
+    # ------------------------------------------------------------------
+
+    def seal_prefix(self, prefix):
+        """Seal one finished allocation cycle by its identifier prefix.
+
+        ``prefix`` is 1..32 ASCII letters, digits or underscores followed by
+        ``-``; it is case-sensitive and matches the beginning of experiment
+        and batch ids.  At most 128 prefixes may be sealed per ledger set.
+        Returns ``None``; sealing is permanent and a repeat call is a no-op.
+        An invalid prefix or an over-limit ledger raises
+        :class:`AllocationError`.  From the successful return on, a new
+        matching ``reserve``, ``admit_batch``, sealed-batch candidate or
+        ``Pool.start_bench`` raises :class:`RetiredIdentity` without writing
+        occupancy or a receipt.  Confirmed work and cancelled allocations
+        keep replaying, can still be cancelled and completed by
+        :meth:`recover`.
+        """
+        check_seal_prefix(prefix)
+        with self._exclusive():
+            with closing(connect(self.path)) as conn:
+                sealed = conn.execute(
+                    'SELECT prefix FROM sealed_prefix').fetchall()
+            if any(row[0] == prefix for row in sealed):
+                self._mirror_sealed_prefixes()
+                return None
+            if len(sealed) >= MAX_SEALED_PREFIXES:
+                raise AllocationError(
+                    f'at most {MAX_SEALED_PREFIXES} prefixes can be sealed')
+            with writing(self.path) as conn:
+                conn.execute(
+                    'INSERT OR IGNORE INTO sealed_prefix(prefix) VALUES (?)',
+                    (prefix,))
+            # Mirror to both pools before returning so the bench database
+            # alone enforces retirement for start_bench.
+            self._mirror_sealed_prefixes()
+        return None
+
+    def _reclaim_set(self, prefix):
+        """Return the failed decisions and empty batches still to forget."""
+        with closing(connect(self.path)) as conn:
+            aborted = [row[0] for row in conn.execute(
+                "SELECT id FROM decision WHERE state='aborted' AND done=1 "
+                "AND substr(id, 1, ?) = ?", (len(prefix), prefix))]
+            empty_batches = [row[0] for row in conn.execute(
+                "SELECT batch_id FROM batch WHERE result='[]' AND state='confirmed' "
+                "AND substr(batch_id, 1, ?) = ?", (len(prefix), prefix))]
+        return aborted, empty_batches
+
+    @staticmethod
+    def _compact(path):
+        with closing(connect(path)) as conn:
+            conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            conn.execute('VACUUM')
+            conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+
+    def reclaim_prefix(self, prefix, *, on_progress=None):
+        """Release the disk space of one sealed prefix's failed history.
+
+        ``prefix`` must already be sealed.  Completed failed allocations and
+        confirmed empty batches under the prefix — including the matching
+        failed rows in both pools — are deleted, and all three databases are
+        compacted.  Every other prefix's receipts and all occupancy, vouchers
+        and confirmed non-empty rosters are untouched.  Returns ``None``.
+        A reclaim killed mid-way is resumed by a retry; sealing and
+        previously returned results remain valid throughout.  ``on_progress``,
+        when callable, is invoked with no arguments at least once after a
+        partial slice is durable and while the whole reclaim is still
+        unfinished (outside the coordinator lock).
+        """
+        check_seal_prefix(prefix)
+        if on_progress is not None and not callable(on_progress):
+            raise AllocationError('on_progress must be callable')
+        notified = False
+        done = False
+        while not done:
+            worked = False
+            with self._exclusive():
+                with closing(connect(self.path)) as conn:
+                    if conn.execute(
+                            'SELECT 1 FROM sealed_prefix WHERE prefix=?',
+                            (prefix,)).fetchone() is None:
+                        raise AllocationError('prefix is not sealed')
+                    done = conn.execute(
+                        'SELECT 1 FROM reclaimed_prefix WHERE prefix=?',
+                        (prefix,)).fetchone() is not None
+                if not done:
+                    aborted, empty_batches = self._reclaim_set(prefix)
+                    if aborted:
+                        worked = True
+                        for pool in self.pools.values():
+                            pool.forget_failed(aborted)
+                        with writing(self.path) as conn:
+                            for identity in aborted:
+                                conn.execute(
+                                    "DELETE FROM decision "
+                                    "WHERE id=? AND state='aborted'",
+                                    (identity,))
+                    elif empty_batches:
+                        worked = True
+                        with writing(self.path) as conn:
+                            for batch_id in empty_batches:
+                                conn.execute(
+                                    "DELETE FROM batch "
+                                    "WHERE batch_id=? AND result='[]'",
+                                    (batch_id,))
+                                conn.execute(
+                                    'DELETE FROM batch_member WHERE batch_id=?',
+                                    (batch_id,))
+                    else:
+                        for pool in self.pools.values():
+                            self._compact(pool.path)
+                        self._compact(self.path)
+                        with writing(self.path) as conn:
+                            conn.execute(
+                                'INSERT OR IGNORE INTO reclaimed_prefix(prefix) '
+                                'VALUES (?)', (prefix,))
+                        done = True
+            if not done and worked and on_progress is not None and not notified:
+                # The lock is released: the durable partial slice and further
+                # allocation by other callers proceed even when this
+                # notification never returns.
+                notified = True
+                on_progress()
+        return None
 
     # ------------------------------------------------------------------
     # Online cross-three-database disaster-recovery checkpoint
