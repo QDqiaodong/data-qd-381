@@ -14,9 +14,16 @@ import json
 import re
 import secrets
 import sqlite3
+import time
 
 IDENTITY = re.compile(r'[A-Za-z0-9_-]{1,64}')
 MAX_UNITS = 1000000
+
+# Dual-pool approval holds: at most this many accepted hold ids are kept in
+# one coordinator ledger, and a hold deadline is a positive integer Unix
+# second no larger than the signed 64-bit maximum.
+MAX_HOLDS_PER_LEDGER = 4096
+MAX_HOLD_DEADLINE = (1 << 63) - 1
 
 # A sealed cycle prefix ends in '-' so it can only match an identifier's
 # beginning; matching is case-sensitive.
@@ -469,17 +476,38 @@ class Pool:
 
 
 class Coordinator:
-    def __init__(self, path, pools):
+    def __init__(self, path, pools, clock=None):
         self.path = Path(path).resolve()
         if len(pools) != 2 or len({self.path, *(pool.path for pool in pools.values())}) != 3:
             raise AllocationError('use separate databases for one coordinator and two pools')
         for key in pools:
             check_id(key)
         self.pools = dict(pools)
+        if clock is not None and not callable(clock):
+            raise AllocationError('clock must be a callable returning Unix seconds')
+        # A shared injectable time source lets one ledger's callers drive the
+        # same deadline clock deterministically; the default is system time.
+        self._clock = clock if clock is not None else time.time
         wal(self.path)
         with writing(self.path) as conn:
             conn.execute('CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), pools TEXT NOT NULL)')
             conn.execute('CREATE TABLE IF NOT EXISTS decision (id TEXT PRIMARY KEY, plan TEXT NOT NULL, state TEXT NOT NULL, done INTEGER NOT NULL, storage_site TEXT NOT NULL DEFAULT \'original\')')
+            # Approval holds live in their own identifier namespace (hold_id is
+            # independent of experiment and batch ids).  A 'held' row reserves
+            # the whole two-pool plan as long as deadline has not passed; the
+            # reservation is coordinator-ledger quota (no pool allocation
+            # rows until confirmation), so an expired hold stops consuming
+            # headroom on the next operation without any recover() sweep.
+            # 'committed' binds the hold to one experiment identity and that
+            # identity owns ordinary decision/pool allocations afterwards;
+            # 'expired' is the durable terminal result of a late confirm.
+            conn.execute('CREATE TABLE IF NOT EXISTS hold ('
+                         'hold_id TEXT PRIMARY KEY, plan TEXT NOT NULL, '
+                         'bench_units INTEGER NOT NULL, storage_units INTEGER NOT NULL, '
+                         'deadline INTEGER NOT NULL, state TEXT NOT NULL, '
+                         "storage_site TEXT NOT NULL DEFAULT 'original', "
+                         'identity TEXT, notified INTEGER NOT NULL DEFAULT 0, '
+                         'created_at TEXT NOT NULL, confirmed_at TEXT)')
             # Ledger of the one online replacement archival pool enabled for
             # this bench/storage set.  A single id=1 row: at most one
             # replacement per coordinator ledger.
@@ -507,6 +535,10 @@ class Coordinator:
             conn.execute('INSERT OR IGNORE INTO settings VALUES (1,?)', (configured,))
             if conn.execute('SELECT pools FROM settings').fetchone() != (configured,):
                 raise AllocationError('coordinator pool identity changed')
+
+    def _now(self):
+        """Current clock value (Unix seconds); tests inject a shared clock."""
+        return self._clock()
 
     def _sealed_prefixes(self):
         with closing(connect(self.path)) as conn:
@@ -578,6 +610,15 @@ class Coordinator:
             row = conn.execute('SELECT capacity FROM config WHERE id=1').fetchone()
         return None if row is None else row[0]
 
+    def _pool_capacity_and_used(self, pool):
+        """Return ``(capacity, total non-aborted units)`` in one read."""
+        with closing(connect(pool.path)) as conn:
+            row = conn.execute(
+                "SELECT (SELECT capacity FROM config WHERE id=1), "
+                "(SELECT coalesce(sum(units), 0) FROM allocation "
+                " WHERE state != 'aborted')").fetchone()
+        return row[0], row[1]
+
     def _decision_storage_site(self, identity):
         with closing(connect(self.path)) as conn:
             row = conn.execute(
@@ -643,9 +684,20 @@ class Coordinator:
                 if prior[0] != encoded:
                     raise AllocationError('identity already used with other quantities')
                 return self._resume(identity, plan, prior[1], prior[2])
+            hold_totals = self._active_hold_totals(self._now())
             try:
                 for name, units in plan.items():
-                    target = active_storage if name == 'storage' else self.pools[name]
+                    if name == 'storage':
+                        target = active_storage
+                        # New storage half routes to the active site, so only
+                        # holds born on that same site reserve against it.
+                        reserved = hold_totals[active_site]
+                    else:
+                        target = self.pools[name]
+                        # The bench pool is never rotated: every active hold
+                        # reserves its bench half on the shared bench.
+                        reserved = hold_totals['bench']
+                    self._ensure_pool_room(target, reserved, units)
                     target.prepare(identity, units)
             except Exhausted:
                 decision = 'aborted'
@@ -663,6 +715,270 @@ class Coordinator:
             state = 'aborted'
             self._decide(identity, state)
         return self._finish(identity, plan, state)
+
+    # ------------------------------------------------------------------
+    # Approval holds (dual-pool quota reservations before signature)
+    #
+    # A hold is a durable coordinator-ledger reservation in its own id
+    # namespace.  It never writes pool allocation rows while unconfirmed:
+    # every admission path adds the active hold totals to the ordinary pool
+    # occupancy when deciding room.  Confirmation converts the one hold into
+    # an ordinary decision plus both pool allocations for one experiment
+    # identity; expiry is evaluated against the injectable clock on every
+    # read, so a due unconfirmed hold frees its headroom immediately.
+    # ------------------------------------------------------------------
+
+    def _active_hold_totals(self, now):
+        """Sum units reserved by currently valid unconfirmed holds.
+
+        Returns ``{'bench': b, 'original': so, 'replacement': sr}`` where the
+        storage totals are split by the site each hold was born on (pre-
+        rollover holds keep reserving the original archival pool).  Rows
+        already ``committed`` own ordinary allocations and are excluded;
+        ``held`` rows at or past their deadline are expired and excluded too.
+        """
+        totals = {'bench': 0, 'original': 0, 'replacement': 0}
+        with closing(connect(self.path)) as conn:
+            rows = conn.execute(
+                "SELECT storage_site, "
+                "coalesce(sum(bench_units), 0), coalesce(sum(storage_units), 0) "
+                "FROM hold WHERE state='held' AND deadline > ? "
+                "GROUP BY storage_site", (now,)).fetchall()
+        for site, bench_units, storage_units in rows:
+            totals['bench'] += bench_units
+            key = site if site in ('original', 'replacement') else 'original'
+            totals[key] += storage_units
+        return totals
+
+    def _ensure_pool_room(self, pool, reserved_units, units):
+        """Raise :class:`Exhausted` when ordinary rows plus holds do not fit."""
+        capacity, used = self._pool_capacity_and_used(pool)
+        if capacity is None:
+            raise AllocationError('pool is not initialized')
+        if used + reserved_units + units > capacity:
+            raise Exhausted('pool cannot fit allocation alongside active holds')
+
+    @staticmethod
+    def _validate_hold_deadline(deadline):
+        # Strict integer rule (bool is rejected because its type is bool).
+        if type(deadline) is not int:
+            raise AllocationError('hold deadline must be an integer Unix second')
+        if deadline > MAX_HOLD_DEADLINE:
+            raise AllocationError('hold deadline is beyond the supported range')
+        return deadline
+
+    def hold(self, hold_id, plan, *, deadline):
+        """Reserve a whole two-pool plan for an approval pending signature.
+
+        Returns ``'held'`` once both pools can keep the full amount for this
+        hold (the quota is reserved from that moment on for every admission
+        path), or ``'blocked'`` when either pool cannot fit the plan; a
+        blocked attempt writes no ledger row and the same id may be retried.
+
+        A accepted ``hold_id`` plus exactly the same canonical plan and
+        deadline is idempotent: the resend returns the historical ``'held'``
+        even after the deadline (expiry never renews the reservation), while
+        any changed parameter raises :class:`AllocationError`.  Each ledger
+        keeps at most ``MAX_HOLDS_PER_LEDGER`` accepted hold ids; a new id
+        beyond the limit raises :class:`AllocationError`.
+        """
+        check_id(hold_id)
+        normalized = canonical_plan(plan)
+        encoded = json.dumps(dict(sorted(normalized.items())))
+        self._validate_hold_deadline(deadline)
+        with self._exclusive():
+            now = self._clock()
+            # One coordinator read connection answers the replay lookup, the
+            # ledger cap, the active rollover site and the live hold totals.
+            with closing(connect(self.path)) as conn:
+                prior = conn.execute(
+                    'SELECT plan, deadline FROM hold WHERE hold_id=?',
+                    (hold_id,)).fetchone()
+                if prior is None:
+                    accepted = conn.execute(
+                        'SELECT count(*) FROM hold').fetchone()[0]
+                    rollover = conn.execute(
+                        'SELECT replacement_path FROM storage_rollover WHERE id=1'
+                    ).fetchone()
+                    grouped = conn.execute(
+                        "SELECT storage_site, "
+                        "coalesce(sum(bench_units), 0), "
+                        "coalesce(sum(storage_units), 0) "
+                        "FROM hold WHERE state='held' AND deadline > ? "
+                        'GROUP BY storage_site', (now,)).fetchall()
+                else:
+                    accepted = None
+                    rollover = None
+                    grouped = None
+            if prior is not None:
+                stored_plan, stored_deadline = prior
+                if stored_plan != encoded or stored_deadline != deadline:
+                    raise AllocationError(
+                        'hold id was already used with different parameters')
+                # Historical outcome is always 'held'; an expired hold is not
+                # renewed and its quota is already excluded by the clock.
+                return 'held'
+
+            if deadline <= now:
+                raise AllocationError('hold deadline must be in the future')
+            if accepted >= MAX_HOLDS_PER_LEDGER:
+                raise AllocationError(
+                    f'at most {MAX_HOLDS_PER_LEDGER} hold ids may be stored '
+                    'per coordinator ledger')
+
+            site = 'replacement' if rollover is not None else 'original'
+            storage_pool = (Pool(rollover[0]) if rollover is not None
+                            else self.pools['storage'])
+            totals = {'bench': 0, 'original': 0, 'replacement': 0}
+            for row_site, bench_units, storage_units in grouped:
+                totals['bench'] += bench_units
+                key = row_site if row_site in ('original', 'replacement') else 'original'
+                totals[key] += storage_units
+            for name, units in normalized.items():
+                if name == 'storage':
+                    pool = storage_pool
+                    reserved = totals[site]
+                else:
+                    pool = self.pools['bench']
+                    reserved = totals['bench']
+                capacity, used = self._pool_capacity_and_used(pool)
+                if capacity is None:
+                    raise AllocationError(f'{name} pool is not initialized')
+                if used + reserved + units > capacity:
+                    return 'blocked'
+
+            created_at = datetime.now(timezone.utc).isoformat()
+            with writing(self.path) as conn:
+                conn.execute(
+                    'INSERT INTO hold (hold_id, plan, bench_units, storage_units, '
+                    'deadline, state, storage_site, identity, notified, '
+                    'created_at, confirmed_at) '
+                    "VALUES (?, ?, ?, ?, ?, 'held', ?, NULL, 0, ?, NULL)",
+                    (hold_id, encoded, normalized['bench'],
+                     normalized['storage'], deadline, site, created_at))
+            return 'held'
+
+    def confirm_hold(self, hold_id, identity, *, after_decision=None):
+        """Commit one active hold's full quota to a first-time experiment.
+
+        Before the deadline the hold is converted, in one serialized step,
+        into an ordinary committed two-pool allocation owned by
+        ``identity``; returns ``'committed'``.  A later resend with the same
+        experiment id returns ``'committed'`` without invoking
+        ``after_decision`` again; the same hold with a different experiment
+        id raises :class:`AllocationError`.  An unknown hold, invalid
+        arguments, an identity that already has an allocation record or has
+        consumed a bench voucher are rejected by the ordinary rules; a
+        sealed-prefix identity raises :class:`RetiredIdentity`.
+
+        An unconfirmed hold at or past its deadline is expired by this call
+        and returns ``'expired'`` without binding any experiment id.  Only the
+        first successful confirmation invokes the zero-argument
+        ``after_decision``, and it runs after the confirmation is durable and
+        the coordinator lock is released, so a blocked, raising or killed
+        notifier can neither undo the commit nor stall other callers.
+        Contending callers for one hold have exactly one winner.
+        """
+        check_id(hold_id)
+        check_id(identity)
+        if after_decision is not None and not callable(after_decision):
+            raise AllocationError('after_decision must be callable')
+
+        should_notify = False
+        with self._exclusive():
+            now = self._clock()
+            with closing(connect(self.path)) as conn:
+                row = conn.execute(
+                    'SELECT plan, deadline, state, identity, storage_site '
+                    'FROM hold WHERE hold_id=?', (hold_id,)).fetchone()
+            if row is None:
+                raise AllocationError('unknown hold id')
+            stored_plan_encoded, deadline, state, committed_identity, site = row
+
+            if state == 'committed':
+                if committed_identity != identity:
+                    raise AllocationError(
+                        'hold was already committed to another experiment')
+                return 'committed'
+
+            if state == 'expired' or now >= deadline:
+                if state != 'expired':
+                    with writing(self.path) as conn:
+                        conn.execute(
+                            "UPDATE hold SET state='expired' "
+                            "WHERE hold_id=? AND state='held'", (hold_id,))
+                return 'expired'
+
+            # The hold is still valid: the target must be eligible for its
+            # first ordinary application, exactly as reserve/admit_batch
+            # enforce.  The hold id itself lives in a separate namespace.
+            with closing(connect(self.path)) as conn:
+                if _sealed_prefix(conn, identity) is not None:
+                    raise RetiredIdentity(
+                        'identity belongs to a sealed allocation cycle')
+                if conn.execute(
+                        'SELECT 1 FROM decision WHERE id=?',
+                        (identity,)).fetchone() is not None:
+                    raise AllocationError(
+                        f'identity {identity!r} already has a normal allocation record')
+            if self.pools['bench'].voucher_recipient(identity) is not None:
+                raise AllocationError(
+                    f'identity {identity!r} has already used a bench handoff voucher')
+
+            plan = json.loads(stored_plan_encoded)
+            plan = {name: int(units) for name, units in plan.items()}
+            for units in plan.values():
+                check_units(units)
+            site = site if site in ('original', 'replacement') else 'original'
+            storage_pool = self._storage_pool_for_site(site)
+            decision_encoded = json.dumps(dict(sorted(plan.items())))
+
+            # Durable pending decision first, mirroring reserve/batch: the
+            # pool rows stay 'prepared' until the coordinator fixes the
+            # decision, so any interruption in this window is settled by
+            # recover() exactly like an ordinary allocation.
+            with writing(self.path) as conn:
+                conn.execute(
+                    'INSERT INTO decision (id, plan, state, done, storage_site) '
+                    "VALUES (?,?,'pending',0,?)",
+                    (identity, decision_encoded, site))
+            for name, units in plan.items():
+                target = storage_pool if name == 'storage' else self.pools['bench']
+                target.prepare(identity, units)
+
+            # This one coordinator transaction is the irrevocable decision
+            # point: the experiment decision and the hold transition flip
+            # together.  ``done`` remains 0 until both pool commits are
+            # materialized below.
+            confirmed_at = datetime.now(timezone.utc).isoformat()
+            with writing(self.path) as conn:
+                changed = conn.execute(
+                    "UPDATE decision SET state='committed' "
+                    "WHERE id=? AND state='pending'", (identity,)).rowcount
+                if changed != 1:
+                    raise AllocationError('hold confirmation decision was not pending')
+                claimed = conn.execute(
+                    "UPDATE hold SET state='committed', identity=?, "
+                    'confirmed_at=?, notified=1 '
+                    "WHERE hold_id=? AND state='held'",
+                    (identity, confirmed_at, hold_id)).rowcount
+                if claimed != 1:
+                    raise AllocationError('hold confirmation was not atomic')
+
+            # Settle both pool commits and mark the decision done before the
+            # lock/notification boundary; idempotent with recover() and with a
+            # later reserve replay.  Storage routes through the hold's birth
+            # site recorded on the decision.
+            self._finish(identity, plan, 'committed')
+            should_notify = after_decision is not None
+
+        # The confirmation is irrevocable and the lock is released before the
+        # zero-arg notification, exactly like batch/move confirmations: a
+        # blocked, raising or killed notifier cannot stall other callers or
+        # undo the commit, and a resend never notifies again.
+        if should_notify:
+            after_decision()
+        return 'committed'
 
     # ------------------------------------------------------------------
     # Atomic batch admission
@@ -752,14 +1068,18 @@ class Coordinator:
             self._reject_batch_identity_conflicts(normalized)
             active_site = self._active_storage_site()
             active_storage = self._storage_pool_for_site(active_site)
+            hold_totals = self._active_hold_totals(self._clock())
             available = {}
             for name in self.pools:
                 pool = active_storage if name == 'storage' else self.pools[name]
-                capacity = self._path_capacity(pool.path)
+                capacity, used = self._pool_capacity_and_used(pool)
                 if capacity is None:
                     raise AllocationError(f'{name} pool is not initialized')
-                used = sum(pool.held().values())
-                available[name] = capacity - used
+                # Active holds reserve their whole plan against the pool their
+                # halves route to (all holds share the bench; storage is split
+                # by birth site across the original/replacement pools).
+                reserved = hold_totals['bench'] if name == 'bench' else hold_totals[active_site]
+                available[name] = capacity - used - reserved
 
             codes = optimize_batch(
                 normalized, available['bench'], available['storage'])
@@ -1184,13 +1504,18 @@ class Coordinator:
             # Durable intent precedes the new-pool write.  The replacement
             # prepare is also the atomic capacity gate: on Exhausted it has
             # inserted nothing, so removing the intent leaves zero footprint
-            # and the original attribution/usage untouched.
+            # and the original attribution/usage untouched.  Active holds
+            # born on the replacement site reserve their storage quota here
+            # too; pre-rollover (original-site) holds never touch this pool.
             with writing(self.path) as conn:
                 conn.execute(
                     'INSERT INTO storage_move (identity, units, state, '
                     'old_released, confirmed_at) VALUES (?, ?, \'pending\', 0, NULL)',
                     (identity, units))
             try:
+                hold_totals = self._active_hold_totals(self._clock())
+                self._ensure_pool_room(
+                    replacement, hold_totals['replacement'], units)
                 replacement.prepare(identity, units)
             except Exhausted:
                 with writing(self.path) as conn:
