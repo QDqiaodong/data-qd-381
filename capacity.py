@@ -300,6 +300,19 @@ class Pool:
                     "DELETE FROM allocation WHERE id=? AND state='aborted'",
                     (identity,))
 
+    def discard_allocation(self, identity):
+        """Delete one allocation row outright (used to undo an unconfirmed move).
+
+        A migration attempt prepares its replacement-pool row only after the
+        coordinator has recorded a ``pending`` move intent.  If that intent is
+        never confirmed (process exit, failed attempt), recovery and a retried
+        migration remove the row completely so the unconfirmed migration can
+        neither pin capacity nor make a later prepare hit a stale aborted row.
+        """
+        check_id(identity)
+        with writing(self.path) as conn:
+            conn.execute('DELETE FROM allocation WHERE id=?', (identity,))
+
     def prepare(self, identity, units):
         check_id(identity)
         check_units(units)
@@ -466,13 +479,30 @@ class Coordinator:
         wal(self.path)
         with writing(self.path) as conn:
             conn.execute('CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), pools TEXT NOT NULL)')
-            conn.execute('CREATE TABLE IF NOT EXISTS decision (id TEXT PRIMARY KEY, plan TEXT NOT NULL, state TEXT NOT NULL, done INTEGER NOT NULL)')
+            conn.execute('CREATE TABLE IF NOT EXISTS decision (id TEXT PRIMARY KEY, plan TEXT NOT NULL, state TEXT NOT NULL, done INTEGER NOT NULL, storage_site TEXT NOT NULL DEFAULT \'original\')')
+            # Ledger of the one online replacement archival pool enabled for
+            # this bench/storage set.  A single id=1 row: at most one
+            # replacement per coordinator ledger.
+            conn.execute('CREATE TABLE IF NOT EXISTS storage_rollover (id INTEGER PRIMARY KEY CHECK(id=1), replacement_path TEXT NOT NULL, created_at TEXT NOT NULL)')
+            # One row per storage migration: 'pending' is an unconfirmed
+            # attempt (its replacement preparation is rolled back by recover);
+            # 'confirmed' owns the replacement quota and carries the deferred
+            # return of the units to the original storage pool.
+            conn.execute('CREATE TABLE IF NOT EXISTS storage_move (identity TEXT PRIMARY KEY, units INTEGER NOT NULL, state TEXT NOT NULL, old_released INTEGER NOT NULL DEFAULT 0, confirmed_at TEXT)')
             conn.execute('CREATE TABLE IF NOT EXISTS cancellation (id TEXT PRIMARY KEY, voucher TEXT NOT NULL UNIQUE, plan TEXT NOT NULL, storage_released INTEGER NOT NULL DEFAULT 0)')
             conn.execute('CREATE TABLE IF NOT EXISTS batch (batch_id TEXT PRIMARY KEY, input TEXT NOT NULL, result TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL)')
             conn.execute('CREATE TABLE IF NOT EXISTS batch_member (batch_id TEXT NOT NULL, identity TEXT NOT NULL, position INTEGER NOT NULL, plan TEXT NOT NULL, PRIMARY KEY (batch_id, identity))')
             conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS batch_member_identity_uidx ON batch_member(identity)')
             conn.execute('CREATE TABLE IF NOT EXISTS sealed_prefix (prefix TEXT PRIMARY KEY)')
             conn.execute('CREATE TABLE IF NOT EXISTS reclaimed_prefix (prefix TEXT PRIMARY KEY)')
+            # Migrate ledgers created before storage routing existed: every
+            # historical decision was born on the original storage pool.
+            decision_columns = [row[1] for row in conn.execute(
+                'PRAGMA table_info(decision)').fetchall()]
+            if 'storage_site' not in decision_columns:
+                conn.execute(
+                    "ALTER TABLE decision ADD COLUMN storage_site TEXT NOT NULL "
+                    "DEFAULT 'original'")
             configured = json.dumps({key: str(pool.path) for key, pool in pools.items()}, sort_keys=True)
             conn.execute('INSERT OR IGNORE INTO settings VALUES (1,?)', (configured,))
             if conn.execute('SELECT pools FROM settings').fetchone() != (configured,):
@@ -507,6 +537,54 @@ class Coordinator:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
+    # ------------------------------------------------------------------
+    # Online storage-pool rollover routing
+    #
+    # The bench pool is never replaced: every experiment keeps sharing the
+    # original bench.  The storage half of NEW allocations is routed to the
+    # durable replacement pool once ``begin_storage_rollover`` has recorded
+    # it; routing is read from the coordinator ledger on every operation, so
+    # a Coordinator instance opened before the rollover sees the switch and
+    # a reopened ledger recovers the same routing.  Old allocations keep
+    # their birth site (``decision.storage_site``) and are moved one by one
+    # through ``move_storage``; the two storage pools meter independently and
+    # their free capacities are never added together.
+    # ------------------------------------------------------------------
+
+    def _rollover_path(self):
+        """Resolved path of the enabled replacement Pool, or None."""
+        with closing(connect(self.path)) as conn:
+            row = conn.execute(
+                'SELECT replacement_path FROM storage_rollover WHERE id=1'
+            ).fetchone()
+        return row[0] if row is not None else None
+
+    def _active_storage_site(self):
+        """The site serving a brand-new storage allocation right now."""
+        return 'replacement' if self._rollover_path() is not None else 'original'
+
+    def _storage_pool_for_site(self, site):
+        """The Pool that owns (or will own) one decision's storage half."""
+        if site == 'replacement':
+            path = self._rollover_path()
+            if path is None:
+                raise AllocationError('storage rollover is not enabled')
+            return Pool(path)
+        return self.pools['storage']
+
+    @staticmethod
+    def _path_capacity(path):
+        with closing(connect(path)) as conn:
+            row = conn.execute('SELECT capacity FROM config WHERE id=1').fetchone()
+        return None if row is None else row[0]
+
+    def _decision_storage_site(self, identity):
+        with closing(connect(self.path)) as conn:
+            row = conn.execute(
+                'SELECT storage_site FROM decision WHERE id=?', (identity,)
+            ).fetchone()
+        return row[0] if row is not None else 'original'
+
     def _decide(self, identity, state):
         with writing(self.path) as conn:
             changed = conn.execute("UPDATE decision SET state=? WHERE id=? AND state='pending'", (state, identity))
@@ -514,8 +592,16 @@ class Coordinator:
                 raise AllocationError('decision is already fixed')
 
     def _finish(self, identity, plan, state):
+        # Route each half to the pool recorded for this decision.  Keeping
+        # the (identity, plan, state) signature preserves subclass overrides
+        # and the crash/recovery resume path.
+        storage_site = self._decision_storage_site(identity)
         for name, units in plan.items():
-            self.pools[name].finish(identity, units, state)
+            if name == 'storage':
+                pool = self._storage_pool_for_site(storage_site)
+            else:
+                pool = self.pools[name]
+            pool.finish(identity, units, state)
         with writing(self.path) as conn:
             conn.execute('UPDATE decision SET done=1 WHERE id=?', (identity,))
         return state
@@ -529,6 +615,8 @@ class Coordinator:
         plan = dict(sorted(plan.items()))
         encoded = json.dumps(plan)
         with self._exclusive():
+            active_site = self._active_storage_site()
+            active_storage = self._storage_pool_for_site(active_site)
             with writing(self.path) as conn:
                 prior = conn.execute('SELECT plan,state,done FROM decision WHERE id=?', (identity,)).fetchone()
                 if prior is None and _sealed_prefix(conn, identity) is not None:
@@ -545,7 +633,10 @@ class Coordinator:
                     'identity already started from a bench voucher')
             if prior is None:
                 with writing(self.path) as conn:
-                    conn.execute("INSERT INTO decision VALUES (?,?,'pending',0)", (identity, encoded))
+                    conn.execute(
+                        'INSERT INTO decision (id, plan, state, done, storage_site) '
+                        "VALUES (?,?,'pending',0,?)",
+                        (identity, encoded, active_site))
             if prior is not None:
                 # A known identity keeps its frozen outcome even if its cycle
                 # was sealed afterwards; confirmed work stays replayable.
@@ -554,7 +645,8 @@ class Coordinator:
                 return self._resume(identity, plan, prior[1], prior[2])
             try:
                 for name, units in plan.items():
-                    self.pools[name].prepare(identity, units)
+                    target = active_storage if name == 'storage' else self.pools[name]
+                    target.prepare(identity, units)
             except Exhausted:
                 decision = 'aborted'
             else:
@@ -658,12 +750,15 @@ class Coordinator:
             # All conflict checks and the capacity snapshot happen under the
             # same serialization as every reserve/cancel/recover transition.
             self._reject_batch_identity_conflicts(normalized)
+            active_site = self._active_storage_site()
+            active_storage = self._storage_pool_for_site(active_site)
             available = {}
             for name in self.pools:
-                capacity = self._pool_capacity(name)
+                pool = active_storage if name == 'storage' else self.pools[name]
+                capacity = self._path_capacity(pool.path)
                 if capacity is None:
                     raise AllocationError(f'{name} pool is not initialized')
-                used = sum(self.pools[name].held().values())
+                used = sum(pool.held().values())
                 available[name] = capacity - used
 
             codes = optimize_batch(
@@ -681,17 +776,20 @@ class Coordinator:
                 for _position, identity, plan in chosen:
                     encoded_plan = json.dumps(dict(sorted(plan.items())))
                     conn.execute(
-                        'INSERT INTO decision (id, plan, state, done) '
-                        'VALUES (?, ?, ?, 0)',
-                        (identity, encoded_plan, 'pending'))
+                        'INSERT INTO decision (id, plan, state, done, storage_site) '
+                        'VALUES (?, ?, ?, 0, ?)',
+                        (identity, encoded_plan, 'pending', active_site))
 
             # Prepare both pools for every chosen member.  The selection was
             # computed against the same held accounting and this lock is held,
             # so every preparation fits; a failure here leaves the pending
-            # decisions for recovery to roll back.
+            # decisions for recovery to roll back.  The storage half goes to
+            # the active (possibly replacement) pool; its free capacity is
+            # never combined with the original storage pool's remainder.
             for _position, identity, plan in chosen:
                 for name, units in plan.items():
-                    self.pools[name].prepare(identity, units)
+                    target = active_storage if name == 'storage' else self.pools[name]
+                    target.prepare(identity, units)
 
             # Atomic batch confirmation: all member decisions become committed
             # together with the batch row, its frozen input/result and the
@@ -790,18 +888,82 @@ class Coordinator:
     def _recover_cancellations(self):
         with closing(connect(self.path)) as conn:
             pending = conn.execute(
-                'SELECT id,plan FROM cancellation WHERE storage_released=0 ORDER BY id'
+                'SELECT c.id, c.plan, d.storage_site, m.state '
+                'FROM cancellation c '
+                'JOIN decision d ON d.id = c.id '
+                'LEFT JOIN storage_move m ON m.identity = c.id '
+                'WHERE c.storage_released=0 ORDER BY c.id'
             ).fetchall()
-        for identity, encoded in pending:
+        for identity, encoded, birth_site, move_state in pending:
             plan = json.loads(encoded)
-            # Targeted release of exactly this original storage batch; the
-            # call is idempotent and never touches later allocations.
-            self.pools['storage'].release(identity, plan['storage'])
+            # The voucher always carries the original plan, but the archival
+            # quota must return to the pool that currently owns it: a confirmed
+            # rollover move (or a decision born on the replacement) lives in
+            # the replacement pool.  An already-left original pool can never
+            # take the return on the ledger's behalf.
+            if move_state == 'confirmed' or birth_site == 'replacement':
+                target = self._storage_pool_for_site('replacement')
+            else:
+                target = self.pools['storage']
+            # Targeted release of exactly this storage batch; the call is
+            # idempotent and never touches later allocations.
+            target.release(identity, plan['storage'])
             with writing(self.path) as conn:
                 conn.execute(
                     'UPDATE cancellation SET storage_released=1 '
                     'WHERE id=? AND storage_released=0',
                     (identity,))
+
+    def _recover_storage_moves(self):
+        """Settle storage-rollover migration ledgers across reopen/kill.
+
+        * A ``confirmed`` move has already deducted the replacement pool; its
+          remaining duty is the deferred, targeted return of the units to the
+          ORIGINAL storage pool once that pool is writable again.  Repeated
+          recovery never releases twice (``old_released`` flag).
+        * A ``pending`` move was never confirmed (the process died after the
+          intent row / replacement preparation).  Its replacement row is
+          deleted and the ledger row removed, so an unconfirmed migration can
+          never permanently pin replacement capacity and the identity can be
+          migrated again.
+        """
+        with closing(connect(self.path)) as conn:
+            rows = conn.execute(
+                'SELECT identity, units, state, old_released '
+                'FROM storage_move ORDER BY identity'
+            ).fetchall()
+        if not rows:
+            return
+        rollover_path = self._rollover_path()
+        replacement = Pool(rollover_path) if rollover_path is not None else None
+        for identity, units, state, old_released in rows:
+            if state != 'confirmed':
+                if replacement is not None:
+                    replacement.discard_allocation(identity)
+                with writing(self.path) as conn:
+                    conn.execute(
+                        "DELETE FROM storage_move WHERE identity=? AND state='pending'",
+                        (identity,))
+                continue
+            # Our protocol commits the replacement row before the coordinator
+            # confirms, so a confirmed move normally has it committed.  Only
+            # complete a still-'prepared' row (an interrupted layout); a row
+            # that was later returned by a cancellation recovery is 'aborted'
+            # and must be left alone.
+            if replacement is not None:
+                with closing(connect(replacement.path)) as pool_conn:
+                    new_state = pool_conn.execute(
+                        'SELECT state FROM allocation WHERE id=?',
+                        (identity,)).fetchone()
+                if new_state is not None and new_state[0] == 'prepared':
+                    replacement.finish(identity, units, 'committed')
+            if not old_released:
+                self.pools['storage'].release(identity, units)
+                with writing(self.path) as conn:
+                    conn.execute(
+                        'UPDATE storage_move SET old_released=1 '
+                        'WHERE identity=? AND old_released=0',
+                        (identity,))
 
     def recover(self):
         with self._exclusive():
@@ -809,8 +971,256 @@ class Coordinator:
                 queued = conn.execute('SELECT id,plan,state,done FROM decision WHERE done=0 ORDER BY id').fetchall()
             result = {identity: self._resume(identity, json.loads(plan), state, done)
                     for identity, plan, state, done in queued}
+            self._recover_storage_moves()
             self._recover_cancellations()
             return result
+
+    # ------------------------------------------------------------------
+    # Online storage-pool rotation
+    #
+    # A rollover lets the laboratory retire the old archival pool without
+    # reopening the coordinator against a different pool identity (which the
+    # settings ledger refuses).  ``begin_storage_rollover`` binds one
+    # independent, initialized, empty replacement Pool to this coordinator
+    # ledger; from then on every NEW reserve/batch routes its storage half
+    # there while the bench stays shared.  Existing allocations stay on the
+    # original pool until ``move_storage`` migrates them one whole allocation
+    # at a time.  The two storage pools keep independent capacity meters.
+    # ------------------------------------------------------------------
+
+    def begin_storage_rollover(self, replacement):
+        """Enable ``replacement`` as the single new archival pool.
+
+        ``replacement`` must be an independent :class:`Pool` on its own
+        database file, already initialized with a capacity and completely
+        empty.  At most one replacement may be enabled per coordinator
+        ledger set.  Returns ``None`` on success; re-sending the exact same
+        replacement pool (same resolved database path, even through a fresh
+        ``Pool`` wrapper or after it has taken allocations) is idempotent and
+        also returns ``None``.  A different pool or any illegal input raises
+        :class:`AllocationError` and leaves the current routing unchanged.
+
+        The routing is persisted in the coordinator database and read on every
+        allocation call, so a ``Coordinator`` instance that was opened before
+        this call (in this or another process) uses the replacement for its
+        next ``reserve``/``admit_batch``.
+        """
+        if not isinstance(replacement, Pool):
+            raise AllocationError(
+                'storage rollover replacement must be an initialized Pool')
+        replacement_path = replacement.path
+        existing_paths = {self.path,
+                          *(pool.path for pool in self.pools.values())}
+        if replacement_path in existing_paths:
+            raise AllocationError(
+                'replacement storage pool must be independent of the '
+                'coordinator, bench and original storage databases')
+        with self._exclusive():
+            with closing(connect(self.path)) as conn:
+                existing = conn.execute(
+                    'SELECT replacement_path FROM storage_rollover WHERE id=1'
+                ).fetchone()
+            if existing is not None:
+                if Path(existing[0]).resolve() == replacement_path:
+                    # Same replacement re-issued: durable no-op success.  Keep
+                    # the sealed-prefix mirror current as a best effort.
+                    try:
+                        replacement.add_sealed_prefixes(self._sealed_prefixes())
+                    except (sqlite3.DatabaseError, OSError):
+                        pass
+                    return None
+                raise AllocationError(
+                    'this bench/storage ledger already has a replacement '
+                    'storage pool')
+
+            try:
+                capacity = self._path_capacity(replacement_path)
+            except sqlite3.DatabaseError as exc:
+                raise AllocationError(
+                    'replacement storage pool is not initialized') from exc
+            if capacity is None:
+                raise AllocationError(
+                    'replacement storage pool is not initialized')
+            try:
+                with closing(connect(replacement_path)) as pool_conn:
+                    allocation_count = pool_conn.execute(
+                        'SELECT count(*) FROM allocation').fetchone()[0]
+            except sqlite3.DatabaseError as exc:
+                raise AllocationError(
+                    'replacement storage pool database is not readable') from exc
+            if allocation_count != 0:
+                raise AllocationError(
+                    'replacement storage pool must be empty at rollover start')
+
+            created_at = datetime.now(timezone.utc).isoformat()
+            with writing(self.path) as conn:
+                conn.execute(
+                    'INSERT INTO storage_rollover (id, replacement_path, '
+                    'created_at) VALUES (1, ?, ?)',
+                    (str(replacement_path), created_at))
+            # Mirror sealed cycle prefixes into the new site too, so the
+            # retirement rules stay uniform if the pool is ever opened
+            # directly; the coordinator itself is the authoritative gate.
+            try:
+                replacement.add_sealed_prefixes(self._sealed_prefixes())
+            except (sqlite3.DatabaseError, OSError):
+                pass
+        return None
+
+    def storage_site(self, identity):
+        """Report where one confirmed, unrevoked allocation's storage lives.
+
+        Returns ``'original'`` for an allocation still on the old archival
+        pool (including one born before the rollover that has not moved),
+        ``'replacement'`` for an allocation first admitted after the rollover
+        or migrated by a confirmed :meth:`move_storage`, and ``None`` when
+        there is no such allocation: unknown identity, an aborted/pending
+        decision, or a cancelled (revoked) allocation.
+        """
+        check_id(identity)
+        with closing(connect(self.path)) as conn:
+            row = conn.execute(
+                'SELECT d.state, d.storage_site, '
+                'EXISTS (SELECT 1 FROM cancellation c WHERE c.id = d.id), '
+                '(SELECT m.state FROM storage_move m WHERE m.identity = d.id) '
+                'FROM decision d WHERE d.id = ?',
+                (identity,)).fetchone()
+        if row is None:
+            return None
+        state, birth_site, revoked, move_state = row
+        if state != 'committed' or revoked:
+            return None
+        if move_state == 'confirmed':
+            return 'replacement'
+        return birth_site if birth_site in ('original', 'replacement') else 'original'
+
+    def move_storage(self, identity, *, after_decision=None):
+        """Migrate one whole committed, uncancelled old-pool storage allocation.
+
+        The entire recorded storage quantity of ``identity`` is moved from the
+        original archival pool to the enabled replacement pool; the bench
+        occupancy, the plan and any batch roster are untouched.  Returns
+        ``'moved'`` when the migration is durably confirmed (and on every
+        later resend for the same uncancelled identity), or ``'blocked'``
+        when the replacement pool cannot fit the full quantity: in that case
+        the original attribution and both pools' usage are unchanged and the
+        call may be retried after replacement capacity is freed.
+
+        Raises :class:`AllocationError` for an unknown identity, a decision
+        that is not fully committed, a cancelled identity, an allocation that
+        was first assigned to the replacement pool, or a ledger without an
+        enabled rollover (plus invalid arguments).
+
+        ``after_decision``, when callable, is invoked with no arguments exactly
+        once, on the first confirmation only -- after the coordinator move
+        record is committed, the replacement row is committed and its capacity
+        deducted, and the coordinator lock has been released.  A blocked,
+        raising or killed notifier cannot stall other callers or undo the
+        confirmed migration; a resend does not call it again.
+
+        Confirmation never writes the original storage pool, so it succeeds
+        while that pool is temporarily unwritable as long as the coordinator
+        ledger and the replacement pool are writable and the replacement has
+        room.  The return of the migrated units to the original pool is
+        recorded as pending and completed by :meth:`recover` once the old pool
+        is writable again.  An attempt that never confirms leaves only a
+        pending ledger row plus a replacement preparation, which
+        :meth:`recover` (or a retried move) discards.
+        """
+        check_id(identity)
+        if after_decision is not None and not callable(after_decision):
+            raise AllocationError('after_decision must be callable')
+
+        should_notify = False
+        with self._exclusive():
+            rollover_path = self._rollover_path()
+            if rollover_path is None:
+                raise AllocationError(
+                    'storage rollover is not enabled for this ledger')
+            replacement = Pool(rollover_path)
+
+            with closing(connect(self.path)) as conn:
+                decision = conn.execute(
+                    'SELECT plan, state, done, storage_site '
+                    'FROM decision WHERE id=?', (identity,)).fetchone()
+                cancelled = conn.execute(
+                    'SELECT 1 FROM cancellation WHERE id=?',
+                    (identity,)).fetchone()
+                move = conn.execute(
+                    'SELECT state FROM storage_move WHERE identity=?',
+                    (identity,)).fetchone()
+
+            if decision is None:
+                raise AllocationError('unknown allocation identity')
+            encoded, state, done, birth_site = decision
+            if cancelled is not None:
+                raise AllocationError(
+                    'cancelled allocation cannot be moved to another pool')
+            if state != 'committed' or done != 1:
+                raise AllocationError(
+                    'only a fully committed allocation can be moved')
+            if move is not None and move[0] == 'confirmed':
+                # Idempotent resend: the confirmed result stands and the
+                # notification is never fired a second time.
+                return 'moved'
+            if birth_site == 'replacement':
+                raise AllocationError(
+                    'allocation was first assigned to the replacement pool')
+
+            plan = json.loads(encoded)
+            units = plan['storage']
+            check_units(units)
+
+            if move is not None:
+                # A stale 'pending' row belongs to an earlier attempt that
+                # never confirmed (its process died).  Undo its replacement
+                # preparation completely before trying again.
+                replacement.discard_allocation(identity)
+                with writing(self.path) as conn:
+                    conn.execute(
+                        "DELETE FROM storage_move WHERE identity=? "
+                        "AND state='pending'", (identity,))
+
+            # Durable intent precedes the new-pool write.  The replacement
+            # prepare is also the atomic capacity gate: on Exhausted it has
+            # inserted nothing, so removing the intent leaves zero footprint
+            # and the original attribution/usage untouched.
+            with writing(self.path) as conn:
+                conn.execute(
+                    'INSERT INTO storage_move (identity, units, state, '
+                    'old_released, confirmed_at) VALUES (?, ?, \'pending\', 0, NULL)',
+                    (identity, units))
+            try:
+                replacement.prepare(identity, units)
+            except Exhausted:
+                with writing(self.path) as conn:
+                    conn.execute(
+                        "DELETE FROM storage_move WHERE identity=? "
+                        "AND state='pending'", (identity,))
+                return 'blocked'
+
+            # Settle the replacement commit before the coordinator confirms so
+            # that at the notification instant the new site already shows
+            # the allocation and its capacity is deducted.
+            replacement.finish(identity, units, 'committed')
+
+            confirmed_at = datetime.now(timezone.utc).isoformat()
+            with writing(self.path) as conn:
+                changed = conn.execute(
+                    "UPDATE storage_move SET state='confirmed', confirmed_at=? "
+                    "WHERE identity=? AND state='pending'",
+                    (confirmed_at, identity)).rowcount
+                if changed != 1:
+                    raise AllocationError('storage move decision was not pending')
+            should_notify = after_decision is not None
+
+        # The lock (and every write transaction) is released before the
+        # notification, exactly like the batch confirmation path: the move
+        # is already irrevocable and settled, so a blocked/raising/killed
+        # notifier cannot stall other callers or hold the serialization lock.
+        if should_notify:
+            after_decision()
+        return 'moved'
 
     # ------------------------------------------------------------------
     # Sealing a finished cycle and reclaiming its failed history
